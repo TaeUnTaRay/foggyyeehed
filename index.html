@@ -460,7 +460,8 @@
     const FROST_WHITE_MIX = 0.62;
     const FROST_SCALE = 0.25;
     const FROST_TINY_SCALE = 0.06;
-    const MP_MAX_DIM = 480;
+    const IS_TOUCH_DEVICE = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    const MP_MAX_DIM = IS_TOUCH_DEVICE ? 480 : 640;
 
     const BREATH_BLOBS_PER_STEP = 12;
     const BREATH_BLOB_ALPHA = 0.36;
@@ -478,10 +479,12 @@
 
     const PINCH_DOWN_THRESHOLD = 0.22;
     const PINCH_UP_THRESHOLD = 0.38;
-    const SMOOTH_PASS_1 = 0.65;
-    const SMOOTH_PASS_2 = 0.40;
-    const STAR_CHASE = 0.55;
-    const TREMOR_WIDTH_RATIO = 0.0006;
+    const PINCH_MIN_CUTOFF = 1.2;    // Lower = steadier when still (Hz)
+const PINCH_BETA = 6.0;          // Higher = faster response during sweeps
+const PINCH_DERIV_CUTOFF = 1.0;  // Velocity smoothing (Hz)
+const BRUSH_FOLLOW_RATE = 18;    // Brush chase (~0.26/frame @60Hz, ~0.14 @120Hz)
+const STAR_FOLLOW_RATE = 26;     // Star chase (~0.35/frame @60Hz, ~0.19 @120Hz)
+const TREMOR_WIDTH_RATIO = 0.0012;
     const PEN_DROPOUT_MS = 250;
     const PEN_RELEASE_FRAMES = 2;
 
@@ -545,6 +548,7 @@
     let running = false;
     let rafId = 0;
     let frameCount = 0;
+    let lastFrameTime = 0;
     let captureRequested = false;
 
     // Media & Audio state
@@ -607,6 +611,60 @@
     let touchPrevMidY = 0;
 
     // Glowing pinch star state
+    // One Euro Filter state (stabilizes both star cursor and brush)
+let pinchFilterReady = false;
+let filterTime = 0;
+let filterRawX = 0;
+let filterRawY = 0;
+let filterX = 0;
+let filterY = 0;
+let filterDx = 0;
+let filterDy = 0;
+
+function resetPinchFilter() {
+  pinchFilterReady = false;
+  filterTime = 0;
+  filterDx = 0;
+  filterDy = 0;
+}
+
+function oneEuroAlpha(cutoff, dtSec) {
+  const tau = 1 / (2 * Math.PI * cutoff);
+  return 1 / (1 + tau / dtSec);
+}
+
+function updatePinchFilter(rawX, rawY, now) {
+  if (!pinchFilterReady || now - filterTime > 250) {
+    pinchFilterReady = true;
+    filterTime = now;
+    filterRawX = filterX = rawX;
+    filterRawY = filterY = rawY;
+    filterDx = 0;
+    filterDy = 0;
+    return;
+  }
+
+  const dtSec = Math.max(0.008, Math.min(0.1, (now - filterTime) / 1000));
+  filterTime = now;
+
+  // Normalize speed by screen short edge so feel matches phone, tablet, and desktop
+  const normScale = Math.max(1, Math.min(cw, ch));
+  const dx = (rawX - filterRawX) / (normScale * dtSec);
+  const dy = (rawY - filterRawY) / (normScale * dtSec);
+  filterRawX = rawX;
+  filterRawY = rawY;
+
+  const aD = oneEuroAlpha(PINCH_DERIV_CUTOFF, dtSec);
+  filterDx += (dx - filterDx) * aD;
+  filterDy += (dy - filterDy) * aD;
+
+  const speed = Math.hypot(filterDx, filterDy);
+  const cutoff = PINCH_MIN_CUTOFF + PINCH_BETA * speed;
+  const a = oneEuroAlpha(cutoff, dtSec);
+
+  filterX += (rawX - filterX) * a;
+  filterY += (rawY - filterY) * a;
+}
     let starX = 0;
     let starY = 0;
     let starAlpha = 0;
@@ -770,8 +828,8 @@
         });
         handsModel.setOptions({
           maxNumHands: 1,
-          modelComplexity: 0,
-          minDetectionConfidence: 0.5,
+          modelComplexity: IS_TOUCH_DEVICE ? 0.5 : 1,
+          minDetectionConfidence: 0.6,
           minTrackingConfidence: 0.5
         });
         handsModel.onResults(onHandsResults);
@@ -1027,153 +1085,154 @@
       }
     }
 
-    function updateHandInteraction(now) {
-      const hasNewHandFrame = handFrameSeq !== processedHandFrameSeq;
+function updateHandInteraction(now, dtSec) {
+  const hasNewHandFrame = handFrameSeq !== processedHandFrameSeq;
+  if (hasNewHandFrame) {
+    processedHandFrameSeq = handFrameSeq;
+  }
+
+  if (!latestLandmarks) {
+    lastWipeX = null;
+    lastWipeY = null;
+    starAlpha += (0 - starAlpha) * (1 - Math.exp(-dtSec * 16));
+
+    if (isHandDrawing) {
       if (hasNewHandFrame) {
-        processedHandFrameSeq = handFrameSeq;
+        releasedFrames += 1;
+      }
+      if (now - lastHandSeenTime >= PEN_DROPOUT_MS && releasedFrames >= PEN_RELEASE_FRAMES) {
+        finishHandStroke();
+        resetPinchFilter();
+      }
+    } else {
+      resetPinchFilter();
+    }
+    return;
+  }
+
+  for (let i = 0; i < 21; i++) {
+    mapVideoToCanvasInto(latestLandmarks[i].x, latestLandmarks[i].y, handPts[i]);
+  }
+
+  const wrist = handPts[0];
+  const thumbTip = handPts[4];
+  const indexMcp = handPts[5];
+  const indexPip = handPts[6];
+  const indexTip = handPts[8];
+  const middleMcp = handPts[9];
+  const middlePip = handPts[10];
+  const middleTip = handPts[12];
+  const ringMcp = handPts[13];
+  const ringPip = handPts[14];
+  const ringTip = handPts[16];
+  const pinkyMcp = handPts[17];
+  const pinkyPip = handPts[18];
+  const pinkyTip = handPts[20];
+
+  const indexCurled = dist2D(wrist, indexTip) < dist2D(wrist, indexPip);
+  const middleCurled = dist2D(wrist, middleTip) < dist2D(wrist, middlePip);
+  const ringCurled = dist2D(wrist, ringTip) < dist2D(wrist, ringPip);
+  const pinkyCurled = dist2D(wrist, pinkyTip) < dist2D(wrist, pinkyPip);
+  const isFist = indexCurled && middleCurled && ringCurled && pinkyCurled;
+
+  const palmLen = dist2D(wrist, middleMcp);
+  const knuckleSpan = dist2D(indexMcp, pinkyMcp);
+
+  if (isFist) {
+    if (isHandDrawing) {
+      finishHandStroke();
+    }
+    resetPinchFilter();
+    starAlpha += (0 - starAlpha) * (1 - Math.exp(-dtSec * 24));
+
+    if (hasNewHandFrame) {
+      const handWidth = Math.max(knuckleSpan, palmLen);
+      const wipeRadiusPx = handWidth * WIPE_RADIUS_HAND_MULT;
+      const fistX = (wrist.x + indexMcp.x + middleMcp.x + ringMcp.x + pinkyMcp.x) * 0.2;
+      const fistY = (wrist.y + indexMcp.y + middleMcp.y + ringMcp.y + pinkyMcp.y) * 0.2;
+      processFistWipe(fistX, fistY, wipeRadiusPx);
+    }
+    return;
+  }
+
+  lastWipeX = null;
+  lastWipeY = null;
+
+  const pinchRatio = palmLen > 1 ? dist2D(thumbTip, indexTip) / palmLen : 1;
+  const indexExtended = dist2D(wrist, indexTip) > dist2D(wrist, indexMcp) * 1.1;
+
+  const pinchX = (thumbTip.x + indexTip.x) * 0.5;
+  const pinchY = (thumbTip.y + indexTip.y) * 0.5;
+
+  if (hasNewHandFrame) {
+    updatePinchFilter(pinchX, pinchY, now);
+  }
+
+  if (!pinchFilterReady) return;
+
+  if (!isHandDrawing) {
+    if (hasNewHandFrame && pinchRatio < PINCH_DOWN_THRESHOLD && indexExtended) {
+      isHandDrawing = true;
+      releasedFrames = 0;
+
+      drawTargetX = brushX = prevBrushX = prevMidX = filterX;
+      drawTargetY = brushY = prevBrushY = prevMidY = filterY;
+
+      if (starAlpha < 0.05) {
+        starX = filterX;
+        starY = filterY;
       }
 
-      if (!latestLandmarks) {
-        lastWipeX = null;
-        lastWipeY = null;
-        starAlpha += (0 - starAlpha) * 0.25;
-
-        if (isHandDrawing) {
-          if (hasNewHandFrame) {
-            releasedFrames += 1;
-          }
-          if (now - lastHandSeenTime >= PEN_DROPOUT_MS && releasedFrames >= PEN_RELEASE_FRAMES) {
-            finishHandStroke();
-          }
-        }
-        return;
-      }
-
-      // Map all 21 landmarks into canvas pixel space in-place
-      for (let i = 0; i < 21; i++) {
-        mapVideoToCanvasInto(latestLandmarks[i].x, latestLandmarks[i].y, handPts[i]);
-      }
-
-      const wrist = handPts[0];
-      const thumbTip = handPts[4];
-      const indexMcp = handPts[5];
-      const indexPip = handPts[6];
-      const indexTip = handPts[8];
-      const middleMcp = handPts[9];
-      const middlePip = handPts[10];
-      const middleTip = handPts[12];
-      const ringMcp = handPts[13];
-      const ringPip = handPts[14];
-      const ringTip = handPts[16];
-      const pinkyMcp = handPts[17];
-      const pinkyPip = handPts[18];
-      const pinkyTip = handPts[20];
-
-      // Fist check: all four fingers curled (tip closer to wrist than middle joint)
-      const indexCurled = dist2D(wrist, indexTip) < dist2D(wrist, indexPip);
-      const middleCurled = dist2D(wrist, middleTip) < dist2D(wrist, middlePip);
-      const ringCurled = dist2D(wrist, ringTip) < dist2D(wrist, ringPip);
-      const pinkyCurled = dist2D(wrist, pinkyTip) < dist2D(wrist, pinkyPip);
-      const isFist = indexCurled && middleCurled && ringCurled && pinkyCurled;
-
-      const palmLen = dist2D(wrist, middleMcp);
-      const knuckleSpan = dist2D(indexMcp, pinkyMcp);
-
-      if (isFist) {
-        if (isHandDrawing) {
+      eraseBrushDot(brushX, brushY, brushRadiusCss * dpr);
+    }
+  } else {
+    if (hasNewHandFrame) {
+      if (pinchRatio > PINCH_UP_THRESHOLD) {
+        releasedFrames += 1;
+        if (releasedFrames >= PEN_RELEASE_FRAMES) {
           finishHandStroke();
         }
-        starAlpha += (0 - starAlpha) * 0.35;
-
-        if (hasNewHandFrame) {
-          const handWidth = Math.max(knuckleSpan, palmLen);
-          const wipeRadiusPx = handWidth * WIPE_RADIUS_HAND_MULT;
-          const fistX = (wrist.x + indexMcp.x + middleMcp.x + ringMcp.x + pinkyMcp.x) * 0.2;
-          const fistY = (wrist.y + indexMcp.y + middleMcp.y + ringMcp.y + pinkyMcp.y) * 0.2;
-          processFistWipe(fistX, fistY, wipeRadiusPx);
-        }
-        return;
-      }
-
-      // Not a fist: reset wipe tracking
-      lastWipeX = null;
-      lastWipeY = null;
-
-      // Relative pinch distance normalized by wrist-to-middle-knuckle length
-      const pinchRatio = palmLen > 1 ? dist2D(thumbTip, indexTip) / palmLen : 1;
-      // Compare against base knuckle so natural curved OK-pinches register while fists stay blocked
-      const indexExtended = dist2D(wrist, indexTip) > dist2D(wrist, indexMcp) * 1.1;
-
-      const pinchX = (thumbTip.x + indexTip.x) * 0.5;
-      const pinchY = (thumbTip.y + indexTip.y) * 0.5;
-
-      // Pen state transitions (with hysteresis + extended index gate on pen-down only)
-      if (!isHandDrawing) {
-        if (hasNewHandFrame && pinchRatio < PINCH_DOWN_THRESHOLD && indexExtended) {
-          isHandDrawing = true;
-          releasedFrames = 0;
-
-          rawLastX = drawTargetX = smooth1X = brushX = prevBrushX = prevMidX = pinchX;
-          rawLastY = drawTargetY = smooth1Y = brushY = prevBrushY = prevMidY = pinchY;
-
-          if (starAlpha < 0.05) {
-            starX = pinchX;
-            starY = pinchY;
-          }
-
-          eraseBrushDot(brushX, brushY, brushRadiusCss * dpr);
-        }
       } else {
-        if (hasNewHandFrame) {
-          if (pinchRatio > PINCH_UP_THRESHOLD) {
-            releasedFrames += 1;
-            if (releasedFrames >= PEN_RELEASE_FRAMES) {
-              finishHandStroke();
-            }
-          } else {
-            releasedFrames = 0;
-            const moveDist = Math.hypot(pinchX - rawLastX, pinchY - rawLastY);
-            if (moveDist >= cw * TREMOR_WIDTH_RATIO) {
-              rawLastX = pinchX;
-              rawLastY = pinchY;
-              drawTargetX = pinchX;
-              drawTargetY = pinchY;
-            }
-          }
-        }
-
-        // Two-pass smoothing: responsive chase toward fingertip
-        if (isHandDrawing) {
-          smooth1X += (drawTargetX - smooth1X) * SMOOTH_PASS_1;
-          smooth1Y += (drawTargetY - smooth1Y) * SMOOTH_PASS_1;
-          brushX += (smooth1X - brushX) * SMOOTH_PASS_2;
-          brushY += (smooth1Y - brushY) * SMOOTH_PASS_2;
-
-          const midX = (prevBrushX + brushX) * 0.5;
-          const midY = (prevBrushY + brushY) * 0.5;
-
-          eraseBrushCurve(prevMidX, prevMidY, prevBrushX, prevBrushY, midX, midY, brushRadiusCss * dpr);
-
-          prevMidX = midX;
-          prevMidY = midY;
-          prevBrushX = brushX;
-          prevBrushY = brushY;
+        releasedFrames = 0;
+        if (Math.hypot(filterX - drawTargetX, filterY - drawTargetY) >= cw * TREMOR_WIDTH_RATIO) {
+          drawTargetX = filterX;
+          drawTargetY = filterY;
         }
       }
-
-      // Glowing star chases pinch point at 0.55 (faster than brush so it sits on fingertip)
-      if (starAlpha < 0.02) {
-        starX = pinchX;
-        starY = pinchY;
-      } else {
-        starX += (pinchX - starX) * STAR_CHASE;
-        starY += (pinchY - starY) * STAR_CHASE;
-      }
-
-      const desiredStarAlpha = isHandDrawing ? 1.0 : (pinchRatio < PINCH_UP_THRESHOLD && indexExtended ? 0.35 : 0);
-      starAlpha += (desiredStarAlpha - starAlpha) * 0.28;
     }
 
+    if (isHandDrawing) {
+      const brushK = 1 - Math.exp(-dtSec * BRUSH_FOLLOW_RATE);
+      brushX += (drawTargetX - brushX) * brushK;
+      brushY += (drawTargetY - brushY) * brushK;
+
+      if (Math.hypot(brushX - prevBrushX, brushY - prevBrushY) >= 0.35 * dpr) {
+        const midX = (prevBrushX + brushX) * 0.5;
+        const midY = (prevBrushY + brushY) * 0.5;
+
+        eraseBrushCurve(prevMidX, prevMidY, prevBrushX, prevBrushY, midX, midY, brushRadiusCss * dpr);
+
+        prevMidX = midX;
+        prevMidY = midY;
+        prevBrushX = brushX;
+        prevBrushY = brushY;
+      }
+    }
+  }
+
+  // Smooth glowing star now follows filtered fingertip coordinate
+  const starK = 1 - Math.exp(-dtSec * STAR_FOLLOW_RATE);
+  if (starAlpha < 0.02) {
+    starX = filterX;
+    starY = filterY;
+  } else {
+    starX += (filterX - starX) * starK;
+    starY += (filterY - starY) * starK;
+  }
+
+  const desiredStarAlpha = isHandDrawing ? 1.0 : (pinchRatio < PINCH_UP_THRESHOLD && indexExtended ? 0.35 : 0);
+  starAlpha += (desiredStarAlpha - starAlpha) * (1 - Math.exp(-dtSec * 18));
+}
     function drawFrostLayer() {
       const sw = frostSmallCanvas.width;
       const sh = frostSmallCanvas.height;
@@ -1367,8 +1426,10 @@
       fogCenterY += (targetFogY - fogCenterY) * FOG_CENTER_EASE;
 
       // Hand gestures (pinch draw & fist wipe)
-      updateHandInteraction(now);
+const dtSec = lastFrameTime ? Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000)) : 1 / 60;
+lastFrameTime = now;
 
+updateHandInteraction(now, dtSec);
       // Breath fogging (paused while drawing via hand or touch, scattered every other frame)
       const breathStrength = sampleBreathStrength(now);
       if (!isHandDrawing && !isTouchDrawing && breathStrength > 0 && frameCount % 2 === 0) {
@@ -1503,6 +1564,8 @@
       buttonFogHeld = false;
       fogHoldBtn.classList.remove('active');
       frameCount = 0;
+      lastFrameTime = 0;
+      resetPinchFilter();
       lastVideoW = video.videoWidth;
       lastVideoH = video.videoHeight;
 
